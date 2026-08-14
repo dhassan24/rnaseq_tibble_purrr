@@ -1,0 +1,449 @@
+---
+title: "RNASeq With purrr::map() and list column"
+format: html
+author: "Danya Hassan"
+---
+
+Import libraries:
+
+```{r}
+library(dplyr)
+library(tibble)
+library(readr)
+library(here)
+library(DESeq2)
+library(purrr) #for map functions
+library(stringr)
+library(ggplot2)
+```
+
+```{r}
+raw_counts <- read_tsv("~/Bioinformatics_Resources/RNASeq_Analysis/data/GSE197576_raw_gene_counts_matrix.tsv.gz")
+```
+
+```{r}
+head(raw_counts)
+```
+
+```{r}
+colnames(raw_counts)
+```
+
+control guide RNA: sgCTRL
+ITPR3 knockout: sgITPR3
+RELB konckout: sgRELB
+low oxygen condition: hypoxia
+normal oxygen condition: normoxia
+
+
+Convert the dataframe to a matrix:
+```{r}
+raw_counts_matrix <- raw_counts[, -1] %>% as.matrix()
+
+rownames(raw_counts_matrix) <- raw_counts$gene
+
+head(raw_counts_matrix)
+```
+
+First doing a DE analysis to compare hypoxia vs normoxia (Norm vs Hyp) in sgCTRL
+
+Columns 1,2 are sgCTRL Normoxia and columns 7,8 are sgCTRL Hypoxia
+
+```{r}
+raw_counts_mat_sub <- raw_counts_matrix[, c(1,2,7,8)]
+head(raw_counts_mat_sub)
+dim(raw_counts_mat_sub)
+```
+
+
+```{r}
+coldata <- data.frame(condition = c("normoxia", "normoxia", "hypoxia", "hypoxis"))
+
+rownames(coldata) <- colnames(raw_counts_mat_sub)
+
+coldata
+```
+
+Now let's make the DEseq2 object:
+
+```{r}
+all(rownames(coldata) == colnames(raw_counts_mat_sub))
+```
+```{r}
+keep <- rowSums(raw_counts_mat_sub > 10) >= 2 #10 counts in at least 2 samples
+
+raw_counts_mat_sub <- raw_counts_mat_sub[keep, ]
+
+dds <- DESeqDataSetFromMatrix(countData = raw_counts_mat_sub,
+                              colData = coldata,
+                              design = ~ condition)
+
+dds <- DESeq(dds)
+res <- results(dds, contrast = c("condition", "normoxia", "hypoxia"))
+
+res
+```
+
+```{r}
+significant_genes <- res %>%
+  as.data.frame() %>%
+  filter(padj < 0.01, abs(log2FoldChange) >= 2) %>%
+  rownames()
+```
+
+```{r}
+significant_genes
+```
+
+## Pathway Analysis
+
+### over-representation test
+
+```{r}
+library(clusterProfiler)
+library(org.Hs.eg.db) #convert gene symbols into ENTRESID
+
+significant_genes_map <- bitr(geneID = significant_genes,
+                              fromType = "SYMBOL", toType = "ENTREZID",
+                              OrgDb = "org.Hs.eg.db")
+
+head(significant_genes_map)
+```
+
+Background genes that are detected in RNAseq experiment:
+
+```{r}
+background_genes <- res %>%
+  as.data.frame() %>%
+  filter(baseMean != 0) %>%
+  rownames_to_column(var = "gene") %>%
+  pull(gene)
+
+background_genes_map <- bitr(geneID = background_genes,
+                             fromType = "SYMBOL", toType = "ENTREZID",
+                             OrgDb = "org.Hs.eg.db")
+```
+
+## Gene Ontology Term Enrichment
+
+### GO defines concepts/classes to describe gene function. It classifies functions along MF, CC, and BP.
+
+```{r}
+ego <- enrichGO(gene = significant_genes_map$ENTREZID,
+                universe = background_genes_map$ENTREZID,
+                OrgDb = "org.Hs.eg.db",
+                ont = "BP",
+                pAdjustMethod = "BH",
+                pvalueCutoff = 0.01,
+                qvalueCutoff = 0.05,
+                readable = TRUE)
+
+head(ego)
+```
+
+```{r}
+library(enrichplot)
+barplot(ego, showCategory = 10)
+```
+
+```{r}
+dotplot(ego)
+```
+
+Angiogenesis and response to oxygen levels are enriched
+
+## MsigDB Hallmark gene sets:
+
+H: hallmark gene sets
+C1: positional gene sets
+C2: curated gene sets
+C3: motif gene sets
+C4: computational gene sets
+C5: GO gene sets
+C6: oncogenic signatures
+C7: immunologic signatures
+
+```{r}
+install.packages("msigdbr")
+library(msigdbr)
+
+m_df <- msigdbr(species = "human")
+head(m_df)
+```
+
+```{r}
+m_t2g <- msigdbr(species = "human", collection = "H") %>%
+  dplyr::select(gs_name, ncbi_gene)
+
+head(m_t2g)
+```
+
+
+```{r}
+em <- enricher(significant_genes_map$ENTREZID, TERM2GENE = m_t2g,
+               universe = background_genes_map$ENTREZID)
+
+head(em)
+```
+
+```{r}
+dotplot(em)
+```
+
+Hypoxia and EMT are at the top (biologically relevant)
+
+## Gene set enrichment analysis
+
+### You take all the genes and pre-rank them by p-value, then rank all the genes by signed fold change * -log10pvalue
+
+```{r}
+res_df <- res %>%
+  as.data.frame() %>%
+  filter(baseMean != 0) %>%
+  rownames_to_column(var = "gene")
+
+res_df <- res_df %>%
+  mutate(signed_rank_stats = sign(log2FoldChange) * -log10(pvalue)) %>%
+  left_join(background_genes_map, by = c("gene" = "SYMBOL")) %>%
+  arrange(desc(signed_rank_stats))
+
+gene_list <- res_df$signed_rank_stats
+names(gene_list) <- res_df$ENTREZID
+
+head(res_df)
+```
+
+Change the infinites to large numbers
+
+```{r}
+res_df<- res_df %>%
+  mutate(negative_log10pvalue = -log10(pvalue)) %>%
+  mutate(negative_log10pvalue = ifelse(is.infinite(negative_log10pvalue), 1000, negative_log10pvalue)) %>%
+  mutate(signed_rank_stats = sign(log2FoldChange) * negative_log10pvalue) %>%
+  na.omit()
+
+gene_list<- res_df$signed_rank_stats
+names(gene_list)<- res_df$ENTREZID
+
+
+em2 <- GSEA(gene_list, TERM2GENE=m_t2g)
+head(em2)
+```
+
+```{r}
+em2 %>%
+  group_by(Description) %>%
+  summarize("Frequency" = n())
+```
+
+```{r}
+em2@result %>% View()
+```
+
+
+```{r}
+p1 <- gseaplot(em2, geneSetID = "HALLMARK_G2M_CHECKPOINT",
+               by = "runningScore", title = "HALLMARK_G2M_CHECKPOINT")
+
+p2 <- gseaplot(em2, geneSetID = "HALLMARK_HYPOXIA",
+               by = "runningScore", title = "HALLMARK_HYPOXIA")
+
+p1/p2
+```
+
+We ranked the full gene list from most up-regulated bo most down-regulated. Most of the hypoxia genes are at the front of the gene list (and neg ES, so downregulated) while most of the G2M checkpoint genes (positive NES) are upregulated
+
+
+## Using DESeq2 for multiple comparisons using list column and purrr:map() so
+that we can do a bunch of other comparisons without copy/pasting and repeating ourselves
+
+We will now look at the following comparisons:
+
+hypoxia vs normoxia under sgCTRL
+sgRELB vs sgCTRL under normoxia
+sgITPR3 vs sgCTRL under normoxia
+sgRELB vs sgCTRL under hypoxia
+sgITPR3 vs sgCTRL under hypoxia
+
+Let's look at an example
+
+```{r}
+head(raw_counts_matrix)
+```
+
+```{r}
+design_table <- colnames(raw_counts_matrix) %>%
+  tibble::enframe(name = "sample_number", value = "sample_name") %>%
+  mutate(condition = stringr::str_replace(sample_name, "[0-9]+_SW_", "")) %>%
+  mutate(condition = stringr::str_replace(condition, "_[0-3]", ""))
+
+design_table <- as.data.frame(design_table)
+rownames(design_table) <- design_table$sample_name
+
+design_table
+```
+
+Now a function for 2 condition DESeq2 Comparison
+
+```{r}
+run_deseq2 <- function(counts_mat, design_table, contrast_name){
+  
+  design_table <- design_table %>%
+    dplyr::filter(condition %in% contrast_name)
+  
+  counts_mat <- counts_mat[, rownames(design_table)]
+  keep <- rowSums(counts_mat > 10) >= 2
+  counts_mat <- counts_mat[keep, ]
+  dds <- DESeqDataSetFromMatrix(countData = counts_mat,
+                                colData = design_table,
+                                design = ~ condition)
+  
+  dds <- DESeq(dds)
+  res <- results(dds, contrast = contrast_name)
+  
+  return (res)
+  
+}
+```
+
+Now test the function:
+
+```{r}
+hypoxia_vs_normoxia_res <- run_deseq2(counts_mat = raw_counts_matrix,
+                                      design_table = design_table,
+                                      contrast_name = c("condition", "sgCTRL_Hyp", "sgCTRL_Norm"))
+
+hypoxia_vs_normoxia_res
+```
+
+
+Since we have the function we can technically call a for loop but it will be better to just make a tibble which can hold a list column. 
+
+```{r}
+res_df <- tibble::tibble(contrast_nominator = c("sgCTRL_Hyp", "sgRELB_Norm", "sgITPR3_Norm","sgRELB_Hyp", "sgITPR3_Hyp"),
+                         contrast_denominator = c("sgCTRL_Norm", "sgCTRL_Norm", "sgCTRL_Norm", "sgCTRL_Hyp", "sgCTRL_Hyp"))
+
+res_df
+```
+
+```{r}
+res_df <- res_df %>%
+  dplyr::mutate(res = map2(contrast_nominator, contrast_denominator,
+                           ~ run_deseq2(counts_mat = raw_counts_matrix,
+                                        design_table = design_table,
+                                        contrast_name = c("condition", .x, .y))))
+
+res_df
+```
+
+```{r}
+res_df$res[[1]]
+```
+## Now let's make volcano plots for all comparisons:
+
+```{r}
+res_df2 <- res_df %>%
+  mutate(res2 = map(res, as.data.frame)) %>%
+  dplyr::select(-res)
+
+res_df2
+```
+
+Now unset it to the full df:
+
+```{r}
+res_df2 %>%
+  tidyr::unnest(cols = res2) %>%
+  head()
+```
+
+```{r}
+res_df2 %>%
+  tidyr::unnest(cols = res2) %>%
+  mutate(comparison = paste0(contrast_nominator, "_vs_", contrast_denominator)) %>%
+  ggplot(aes(x = log2FoldChange, y = -log10(pvalue))) +
+  geom_point() + facet_wrap(~comparison)
+```
+
+
+Now for each comparison, find the differentially expressed genes:
+
+```{r}
+filter_sig_genes <- function(res) {
+  sig_genes <- res %>% as.data.frame() %>%
+    dplyr::filter(padj < 0.01, abs(log2FoldChange) >= 2) %>%
+    rownames()
+  
+  return (sig_genes)
+}
+
+filter_sig_genes(hypoxia_vs_normoxia_res) %>%
+  head()
+```
+
+```{r}
+head(res_df)
+```
+
+```{r}
+res_df <- res_df %>%
+  mutate(sig_genes = map(res, filter_sig_genes))
+
+res_df
+```
+
+```{r}
+res_df$sig_genes[1] #For res 1
+```
+
+Trying a gene set over-representation analysis for each comparison
+```{r}
+m_t2g <- msigdbr(species = "human", collection = "H") %>%
+  dplyr::select(gs_name, db_gene_symbol)
+
+head(m_t2g)
+```
+
+```{r}
+em <- enricher(gene = significant_genes_map$ENTREZID,
+               universe = background_genes_map$ENTREZID, 
+               TERM2GENE = m_t2g)
+
+res_df <- res_df %>%
+  mutate(hallmark_res = map(sig_genes, ~enricher(.x, TERM2GENE = m_t2g, universe = background_genes_map$SYMBOL)))
+
+res_df
+```
+
+Now we have a tibble with the list columns and we can extract each one, depending on the DEG experiment we're intersted in! Let's try looking at a dotplot for one of them:
+
+```{r}
+res_df <- res_df %>%
+  mutate(dotplots = map(hallmark_res, dotplot))
+
+res_df
+```
+
+```{r}
+res_df$dotplots[3]
+
+#No terms were enriched
+```
+
+
+```{r}
+res_df$dotplots[1]
+```
+
+How to save your images:
+```{r}
+# pwalk(list(a = res_df$contrast_nominator, b = res_df$contrast_demoniator, c = res_df$dotplots),
+#      safely(function(a, b,c) ggsave(filename = paste0("~/blog_data/", a, "_vs_",b, ".pdf"), 
+#                                     plot = c, width = 6, height = 6)))
+```
+
+
+
+
+
+
